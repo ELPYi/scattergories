@@ -12,7 +12,7 @@ import MuteButton from './components/MuteButton';
 import { audio } from './lib/audio';
 
 const MENU_PHASES = new Set(['LANDING', 'LOBBY']);
-const GAME_PHASES = new Set(['ROUND_START', 'PLAYING', 'VALIDATION', 'ROUND_RESULTS']);
+const GAME_PHASES = new Set(['ROUND_START', 'PLAYING', 'COLLECTING', 'VALIDATION', 'ROUND_RESULTS']);
 
 export default function App() {
   const { state } = useGame();
@@ -39,6 +39,10 @@ export default function App() {
       case 'ROUND_START':
         return <RoundStart />;
       case 'PLAYING':
+      // The server sits in COLLECTING for a couple of seconds after time-up. A
+      // player reconnecting in that window used to fall through to `default`
+      // and land on the Landing page — indistinguishable from being kicked.
+      case 'COLLECTING':
         return <Playing />;
       case 'VALIDATION':
         return <Validation />;

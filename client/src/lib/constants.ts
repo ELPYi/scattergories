@@ -3,6 +3,8 @@ export type GamePhase =
   | 'LOBBY'
   | 'ROUND_START'
   | 'PLAYING'
+  // Server-side grace window after time-up; renders as the Playing screen
+  | 'COLLECTING'
   | 'VALIDATION'
   | 'ROUND_RESULTS'
   | 'FINAL_RESULTS';
@@ -26,6 +28,7 @@ export interface RoomSettings {
 
 export interface CategoryResult {
   playerId: string;
+  nickname?: string;
   answer: string;
   valid: boolean;
   duplicate: boolean;

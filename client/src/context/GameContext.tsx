@@ -8,6 +8,40 @@ import {
   PlayerScore,
 } from '../lib/constants';
 
+const SESSION_KEY = 'scattergories_session';
+const REJOIN_ACK_TIMEOUT_MS = 5000;
+const REJOIN_MAX_ATTEMPTS = 4;
+const REJOIN_BASE_DELAY_MS = 500;
+
+/**
+ * The reconnect token is the sole credential for reclaiming a seat. It replaces
+ * matching on nickname, which both raced the server's disconnect detection and
+ * let anyone holding the room code seize a disconnected player's slot.
+ */
+function saveSession(roomCode: string, token: string): void {
+  if (!token) return;
+  sessionStorage.setItem(SESSION_KEY, JSON.stringify({ roomCode, token }));
+}
+
+function loadSession(): { roomCode: string; token: string } | null {
+  const raw = sessionStorage.getItem(SESSION_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.roomCode === 'string' && typeof parsed?.token === 'string') {
+      return { roomCode: parsed.roomCode, token: parsed.token };
+    }
+  } catch {
+    // fall through to clearing the unusable entry
+  }
+  sessionStorage.removeItem(SESSION_KEY);
+  return null;
+}
+
+function clearSession(): void {
+  sessionStorage.removeItem(SESSION_KEY);
+}
+
 interface GameState {
   phase: GamePhase;
   playerId: string | null;
@@ -25,6 +59,10 @@ interface GameState {
     [playerId: string]: { nickname: string; answers: { [catIndex: number]: string } };
   } | null;
   votedCount: number;
+  /** Whether *this* player has already submitted / voted this round. Restored on
+   *  reconnect so the UI does not offer a form the server will refuse. */
+  hasSubmitted: boolean;
+  hasVoted: boolean;
   // Results
   roundResults: { [catIndex: number]: CategoryResult[] } | null;
   playerScores: PlayerScore[];
@@ -34,7 +72,7 @@ interface GameState {
 type Action =
   | { type: 'SET_PHASE'; phase: GamePhase }
   | { type: 'JOINED_ROOM'; playerId: string; roomCode: string; players: Player[]; settings: RoomSettings }
-  | { type: 'REJOINED_ROOM'; playerId: string; roomCode: string; players: Player[]; settings: RoomSettings; phase: GamePhase; currentRound: number; totalRounds: number; currentLetter: string; categories: string[]; timerEndsAt: number | null; answersForVoting: any | null; roundResults: any | null; playerScores: PlayerScore[] | null }
+  | { type: 'REJOINED_ROOM'; playerId: string; roomCode: string; players: Player[]; settings: RoomSettings; phase: GamePhase; currentRound: number; totalRounds: number; currentLetter: string; categories: string[]; timerEndsAt: number | null; answersForVoting: any | null; roundResults: any | null; playerScores: PlayerScore[] | null; hasSubmitted: boolean; hasVoted: boolean }
   | { type: 'PLAYER_JOINED'; player: Player }
   | { type: 'PLAYER_LEFT'; players: Player[] }
   | { type: 'PLAYERS_UPDATED'; players: Player[] }
@@ -43,6 +81,8 @@ type Action =
   | { type: 'PLAYING'; timerEndsAt: number }
   | { type: 'PLAYER_SUBMITTED'; submittedCount: number }
   | { type: 'TIME_UP' }
+  | { type: 'LOCAL_SUBMITTED' }
+  | { type: 'LOCAL_VOTED' }
   | { type: 'VALIDATION_START'; answers: any; categories: string[]; letter: string }
   | { type: 'PLAYER_VOTED'; votedCount: number }
   | { type: 'ROUND_RESULTS'; roundResults: any; players: PlayerScore[]; currentRound: number; totalRounds: number }
@@ -50,7 +90,7 @@ type Action =
   | { type: 'PLAY_AGAIN'; players: Player[] }
   | { type: 'SET_ERROR'; error: string }
   | { type: 'CLEAR_ERROR' }
-  | { type: 'RESET' };
+  | { type: 'RESET'; error?: string };
 
 const initialState: GameState = {
   phase: 'LANDING',
@@ -66,6 +106,8 @@ const initialState: GameState = {
   submittedCount: 0,
   answersForVoting: null,
   votedCount: 0,
+  hasSubmitted: false,
+  hasVoted: false,
   roundResults: null,
   playerScores: [],
   error: null,
@@ -103,6 +145,8 @@ function reducer(state: GameState, action: Action): GameState {
         answersForVoting: action.answersForVoting ?? state.answersForVoting,
         roundResults: action.roundResults ?? state.roundResults,
         playerScores: action.playerScores ?? state.playerScores,
+        hasSubmitted: action.hasSubmitted,
+        hasVoted: action.hasVoted,
         error: null,
       };
     case 'PLAYER_LEFT':
@@ -120,6 +164,8 @@ function reducer(state: GameState, action: Action): GameState {
         currentLetter: action.letter,
         categories: action.categories,
         submittedCount: 0,
+        hasSubmitted: false,
+        hasVoted: false,
         roundResults: null,
       };
     case 'PLAYING':
@@ -128,12 +174,17 @@ function reducer(state: GameState, action: Action): GameState {
       return { ...state, submittedCount: action.submittedCount };
     case 'TIME_UP':
       return { ...state, timerEndsAt: null };
+    case 'LOCAL_SUBMITTED':
+      return { ...state, hasSubmitted: true };
+    case 'LOCAL_VOTED':
+      return { ...state, hasVoted: true };
     case 'VALIDATION_START':
       return {
         ...state,
         phase: 'VALIDATION',
         answersForVoting: action.answers,
         votedCount: 0,
+        hasVoted: false,
       };
     case 'PLAYER_VOTED':
       return { ...state, votedCount: action.votedCount };
@@ -167,7 +218,7 @@ function reducer(state: GameState, action: Action): GameState {
     case 'CLEAR_ERROR':
       return { ...state, error: null };
     case 'RESET':
-      return { ...initialState };
+      return { ...initialState, error: action.error ?? null };
     default:
       return state;
   }
@@ -219,31 +270,20 @@ export function GameProvider({ children }: { children: React.ReactNode }) {
       socket.connect();
     }
 
-    const handleConnect = () => {
-      const s = stateRef.current;
+    let cancelled = false;
 
-      // Determine session to rejoin: prefer live React state, fall back to sessionStorage
-      let roomCode = s.roomCode;
-      let nickname: string | null = null;
+    const attemptRejoin = (code: string, token: string, attempt: number) => {
+      if (cancelled) return;
 
-      if (roomCode) {
-        nickname = s.players.find((p) => p.id === s.playerId)?.nickname ?? null;
-      } else {
-        const saved = sessionStorage.getItem('scattergories_session');
-        if (saved) {
-          try {
-            const parsed = JSON.parse(saved);
-            roomCode = parsed.roomCode ?? null;
-            nickname = parsed.nickname ?? null;
-          } catch {
-            sessionStorage.removeItem('scattergories_session');
-          }
-        }
-      }
+      // Without an ack timeout a rejoin that races another drop never resolves,
+      // leaving the client wedged in a stale room with no retry.
+      socket
+        .timeout(REJOIN_ACK_TIMEOUT_MS)
+        .emit('room:rejoin', { code, token }, (err: unknown, res: any) => {
+          if (cancelled) return;
 
-      if (roomCode && nickname) {
-        socket.emit('room:rejoin', { code: roomCode, nickname }, (res: any) => {
-          if (res.ok) {
+          if (!err && res?.ok) {
+            saveSession(res.room.code, res.token);
             dispatch({
               type: 'REJOINED_ROOM',
               playerId: res.playerId,
@@ -259,23 +299,44 @@ export function GameProvider({ children }: { children: React.ReactNode }) {
               answersForVoting: res.room.answersForVoting ?? null,
               roundResults: res.room.roundResults ?? null,
               playerScores: res.room.playerScores ?? null,
+              hasSubmitted: res.room.hasSubmitted ?? false,
+              hasVoted: res.room.hasVoted ?? false,
             });
-          } else {
-            // Room expired or player not found — clear stale session
-            sessionStorage.removeItem('scattergories_session');
-            if (stateRef.current.roomCode) {
-              dispatch({ type: 'RESET' });
-            }
+            return;
+          }
+
+          // Only a definitive server verdict ends the session. Anything else
+          // (ack timeout, transport error) is transient, so retry rather than
+          // ejecting a player who is mid-game.
+          const isFatal = !err && res?.fatal === true;
+          if (!isFatal && attempt < REJOIN_MAX_ATTEMPTS - 1) {
+            const delay = REJOIN_BASE_DELAY_MS * 2 ** attempt;
+            window.setTimeout(() => attemptRejoin(code, token, attempt + 1), delay);
+            return;
+          }
+
+          if (!isFatal) return; // give up quietly; the next `connect` retries
+
+          clearSession();
+          if (stateRef.current.roomCode) {
+            dispatch({ type: 'RESET', error: res?.error || 'Disconnected from the room' });
           }
         });
-      }
+    };
+
+    const handleConnect = () => {
+      const session = loadSession();
+      if (session) attemptRejoin(session.roomCode, session.token, 0);
     };
 
     socket.on('connect', handleConnect);
 
     return () => {
+      cancelled = true;
+      // NB: never call bare socket.off() here - it strips every listener on the
+      // shared socket, including the game listeners registered by the effect
+      // below, and the client silently stops receiving all game events.
       socket.off('connect', handleConnect);
-      socket.off();
     };
   }, []);
 
@@ -381,10 +442,7 @@ export function GameProvider({ children }: { children: React.ReactNode }) {
   const createRoom = useCallback((nickname: string) => {
     socket.emit('room:create', { nickname }, (res: any) => {
       if (res.ok) {
-        sessionStorage.setItem(
-          'scattergories_session',
-          JSON.stringify({ roomCode: res.room.code, nickname })
-        );
+        saveSession(res.room.code, res.token);
         dispatch({
           type: 'JOINED_ROOM',
           playerId: res.playerId,
@@ -401,10 +459,7 @@ export function GameProvider({ children }: { children: React.ReactNode }) {
   const joinRoom = useCallback((code: string, nickname: string) => {
     socket.emit('room:join', { code: code.toUpperCase(), nickname }, (res: any) => {
       if (res.ok) {
-        sessionStorage.setItem(
-          'scattergories_session',
-          JSON.stringify({ roomCode: res.room.code, nickname })
-        );
+        saveSession(res.room.code, res.token);
         dispatch({
           type: 'JOINED_ROOM',
           playerId: res.playerId,
@@ -431,11 +486,13 @@ export function GameProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const submitAnswers = useCallback((answers: { [catIndex: number]: string }) => {
+    dispatch({ type: 'LOCAL_SUBMITTED' });
     socket.emit('game:submit-answers', { answers }, () => {});
   }, []);
 
   const submitVotes = useCallback(
     (votes: { [catIndex: number]: { [playerId: string]: boolean } }) => {
+      dispatch({ type: 'LOCAL_VOTED' });
       socket.emit('game:vote', { votes }, () => {});
     },
     []
@@ -450,7 +507,7 @@ export function GameProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const leaveRoom = useCallback(() => {
-    sessionStorage.removeItem('scattergories_session');
+    clearSession();
     socket.emit('room:leave');
     dispatch({ type: 'RESET' });
   }, []);

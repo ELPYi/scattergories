@@ -118,13 +118,14 @@ export default function FinalResults() {
                     <div className="space-y-1">
                       {results.map((r) => {
                         const player = state.players.find((pl) => pl.id === r.playerId);
+                        const name = r.nickname || player?.nickname || '';
                         return (
                           <div
                             key={r.playerId}
                             className="flex items-center justify-between text-sm px-2 py-1 rounded-lg bg-white/5"
                           >
                             <span className="text-primary-200 text-xs w-20 truncate">
-                              {player?.nickname}
+                              {name}
                             </span>
                             <span
                               className={`flex-1 text-center font-medium ${

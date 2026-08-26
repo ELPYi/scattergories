@@ -1,11 +1,47 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useGame } from '../context/GameContext';
-import { ValidationMode } from '../lib/constants';
+import { RoomSettings, ValidationMode } from '../lib/constants';
 import { useI18n } from '../context/I18nContext';
+
+const SETTINGS_DEBOUNCE_MS = 200;
 
 export default function Lobby() {
   const { state, isHost, updateSettings, startGame, leaveRoom } = useGame();
   const { t } = useI18n();
+
+  // Dragging a range input fires onChange on every step. Emitting each one sent
+  // a burst of ~20 messages per drag, each broadcast to every player. Keep a
+  // local copy for instant feedback and debounce what goes over the wire.
+  const [draft, setDraft] = useState<RoomSettings>(state.settings);
+  const pendingRef = useRef<Partial<RoomSettings>>({});
+  const timerRef = useRef<number | null>(null);
+  const dirtyRef = useRef(false);
+
+  // Adopt server state unless we have an unflushed local edit.
+  useEffect(() => {
+    if (!dirtyRef.current) setDraft(state.settings);
+  }, [state.settings]);
+
+  useEffect(() => () => {
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+  }, []);
+
+  const pushSettings = (patch: Partial<RoomSettings>) => {
+    setDraft((prev) => ({ ...prev, ...patch }));
+    pendingRef.current = { ...pendingRef.current, ...patch };
+    dirtyRef.current = true;
+
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      const batch = pendingRef.current;
+      pendingRef.current = {};
+      dirtyRef.current = false;
+      updateSettings(batch);
+    }, SETTINGS_DEBOUNCE_MS);
+  };
+
+  const shown = isHost ? draft : state.settings;
 
   return (
     <div className="min-h-screen flex items-center justify-center p-4">
@@ -57,11 +93,11 @@ export default function Lobby() {
                   min={30}
                   max={300}
                   step={15}
-                  value={state.settings.timerSeconds}
-                  onChange={(e) => updateSettings({ timerSeconds: Number(e.target.value) })}
+                  value={shown.timerSeconds}
+                  onChange={(e) => pushSettings({ timerSeconds: Number(e.target.value) })}
                   className="w-full accent-teal-400"
                 />
-                <span className="text-sm font-bold">{state.settings.timerSeconds}s</span>
+                <span className="text-sm font-bold">{shown.timerSeconds}s</span>
               </div>
               <div>
                 <label className="text-sm text-primary-200">{t('lobby.rounds')}</label>
@@ -70,11 +106,11 @@ export default function Lobby() {
                   min={1}
                   max={10}
                   step={1}
-                  value={state.settings.numRounds}
-                  onChange={(e) => updateSettings({ numRounds: Number(e.target.value) })}
+                  value={shown.numRounds}
+                  onChange={(e) => pushSettings({ numRounds: Number(e.target.value) })}
                   className="w-full accent-teal-400"
                 />
-                <span className="text-sm font-bold">{state.settings.numRounds}</span>
+                <span className="text-sm font-bold">{shown.numRounds}</span>
               </div>
               <div>
                 <label className="text-sm text-primary-200">{t('lobby.categoriesPerRound')}</label>
@@ -83,11 +119,11 @@ export default function Lobby() {
                   min={3}
                   max={16}
                   step={1}
-                  value={state.settings.numCategories}
-                  onChange={(e) => updateSettings({ numCategories: Number(e.target.value) })}
+                  value={shown.numCategories}
+                  onChange={(e) => pushSettings({ numCategories: Number(e.target.value) })}
                   className="w-full accent-teal-400"
                 />
-                <span className="text-sm font-bold">{state.settings.numCategories}</span>
+                <span className="text-sm font-bold">{shown.numCategories}</span>
               </div>
               <div>
                 <label className="text-sm text-primary-200 block mb-2">{t('lobby.validationMode')}</label>
@@ -95,9 +131,9 @@ export default function Lobby() {
                   {(['auto', 'vote'] as ValidationMode[]).map((mode) => (
                     <button
                       key={mode}
-                      onClick={() => updateSettings({ validationMode: mode })}
+                      onClick={() => pushSettings({ validationMode: mode })}
                       className={`flex-1 py-2 px-3 rounded-xl text-sm font-bold transition-all ${
-                        state.settings.validationMode === mode
+                        shown.validationMode === mode
                           ? 'bg-teal-500 text-white'
                           : 'bg-white/10 text-primary-200 hover:bg-white/20'
                       }`}
@@ -107,9 +143,9 @@ export default function Lobby() {
                   ))}
                 </div>
                 <p className="text-xs text-primary-300 mt-1">
-                  {state.settings.validationMode === 'auto' &&
+                  {shown.validationMode === 'auto' &&
                     t('lobby.validationAutoDesc')}
-                  {state.settings.validationMode === 'vote' &&
+                  {shown.validationMode === 'vote' &&
                     t('lobby.validationVoteDesc')}
                 </p>
               </div>

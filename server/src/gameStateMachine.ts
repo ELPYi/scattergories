@@ -4,6 +4,26 @@ import { pickLetter } from './letterPool';
 import { pickCategories } from './categories';
 import { validateAnswers } from './validation';
 import { calculateRoundResults, sumRoundPoints } from './scoring';
+import { touchRoom } from './roomManager';
+
+const LETTER_REVEAL_MS = 4500; // roll animation + pause
+const COLLECT_GRACE_MS = 2000; // wait for in-flight auto-submits
+// Backstop so a player who never votes (and never drops) cannot wedge the room.
+const VALIDATION_MAX_MS = 5 * 60_000;
+
+function setPhaseTimeout(room: Room, fn: () => void, ms: number): void {
+  if (room.phaseTimeoutId) clearTimeout(room.phaseTimeoutId);
+  room.phaseTimeoutId = setTimeout(() => {
+    room.phaseTimeoutId = null;
+    if (room.closed) return;
+    fn();
+  }, ms);
+}
+
+/** Players we are still willing to wait on. */
+function activePlayerIds(room: Room): string[] {
+  return room.players.filter((p) => p.connected).map((p) => p.id);
+}
 
 export function startRound(io: Server, room: Room): void {
   room.currentRound++;
@@ -13,6 +33,7 @@ export function startRound(io: Server, room: Room): void {
   room.voteState = {};
   room.votedPlayers = new Set();
   room.roundResults = {};
+  touchRoom(room);
 
   // Pick letter and categories
   const letter = pickLetter(room.usedLetters);
@@ -29,7 +50,7 @@ export function startRound(io: Server, room: Room): void {
   });
 
   // After a brief letter-reveal delay, transition to PLAYING
-  setTimeout(() => {
+  setPhaseTimeout(room, () => {
     room.phase = 'PLAYING';
     const timerMs = room.settings.timerSeconds * 1000;
     room.timerEndsAt = Date.now() + timerMs;
@@ -39,10 +60,13 @@ export function startRound(io: Server, room: Room): void {
     });
 
     // Server-side timer for expiration
+    if (room.timerId) clearTimeout(room.timerId);
     room.timerId = setTimeout(() => {
+      room.timerId = null;
+      if (room.closed) return;
       handleTimeUp(io, room);
     }, timerMs);
-  }, 4500); // 4.5 second letter reveal (roll animation + pause)
+  }, LETTER_REVEAL_MS);
 }
 
 export function handlePlayerSubmit(
@@ -52,52 +76,83 @@ export function handlePlayerSubmit(
   answers: { [catIndex: number]: string }
 ): void {
   // Accept answers during PLAYING or COLLECTING (grace period after time-up)
-  if (room.phase !== 'PLAYING' && room.phase !== 'COLLECTING' as any) return;
+  if (room.phase !== 'PLAYING' && room.phase !== 'COLLECTING') return;
 
   room.roundAnswers[playerId] = answers;
   room.submittedPlayers.add(playerId);
+  touchRoom(room);
 
   io.to(room.code).emit('game:player-submitted', {
     playerId,
     submittedCount: room.submittedPlayers.size,
-    totalPlayers: room.players.filter((p) => p.connected).length,
+    totalPlayers: activePlayerIds(room).length,
   });
 
   // If everyone submitted early during PLAYING, skip straight to processing
-  if (room.phase === 'PLAYING') {
-    const connectedPlayers = room.players.filter((p) => p.connected);
-    if (room.submittedPlayers.size >= connectedPlayers.length) {
-      if (room.timerId) {
-        clearTimeout(room.timerId);
-        room.timerId = null;
-      }
-      room.timerEndsAt = null;
-      // Skip grace period - everyone already submitted
-      (room.phase as any) = 'COLLECTING';
-      io.to(room.code).emit('game:time-up');
-      processRound(io, room);
-    }
+  if (room.phase === 'PLAYING' && allSubmitted(room)) {
+    beginCollecting(io, room, 0);
   }
 }
 
-function handleTimeUp(io: Server, room: Room): void {
-  if (room.phase !== 'PLAYING') return;
+function allSubmitted(room: Room): boolean {
+  const active = activePlayerIds(room);
+  return active.length > 0 && active.every((id) => room.submittedPlayers.has(id));
+}
 
-  // Enter grace period to collect auto-submitted answers
-  (room.phase as any) = 'COLLECTING';
+function allVoted(room: Room): boolean {
+  const active = activePlayerIds(room);
+  return active.length > 0 && active.every((id) => room.votedPlayers.has(id));
+}
+
+/**
+ * Re-evaluates whether the current phase can advance. Called whenever the set of
+ * players changes, since a disconnect or leave can be the event that satisfies
+ * the "everyone has submitted/voted" condition — without this, VALIDATION hangs
+ * forever when the last player we were waiting on drops.
+ */
+export function checkPhaseCompletion(io: Server, room: Room): void {
+  if (room.closed) return;
+
+  if (room.phase === 'PLAYING' && allSubmitted(room)) {
+    beginCollecting(io, room, 0);
+    return;
+  }
+
+  if (room.phase === 'VALIDATION' && allVoted(room)) {
+    finishRound(io, room);
+    return;
+  }
+
+  // Everyone who could act is gone — stop the round rather than stall.
+  if (activePlayerIds(room).length === 0) return;
+}
+
+function beginCollecting(io: Server, room: Room, graceMs: number): void {
+  if (room.timerId) {
+    clearTimeout(room.timerId);
+    room.timerId = null;
+  }
   room.timerEndsAt = null;
-  room.timerId = null;
+  room.phase = 'COLLECTING';
 
   // Tell clients time is up - they should auto-submit now
   io.to(room.code).emit('game:time-up');
 
-  // Wait 2 seconds for any in-flight auto-submits to arrive
-  setTimeout(() => {
+  if (graceMs <= 0) {
     processRound(io, room);
-  }, 2000);
+    return;
+  }
+  setPhaseTimeout(room, () => processRound(io, room), graceMs);
+}
+
+function handleTimeUp(io: Server, room: Room): void {
+  if (room.phase !== 'PLAYING') return;
+  // Enter grace period to collect auto-submitted answers
+  beginCollecting(io, room, COLLECT_GRACE_MS);
 }
 
 function processRound(io: Server, room: Room): void {
+  if (room.closed) return;
   if (room.settings.validationMode === 'vote') {
     startValidation(io, room);
   } else {
@@ -129,6 +184,10 @@ function startValidation(io: Server, room: Room): void {
     categories: room.currentCategories,
     letter: room.currentLetter,
   });
+
+  setPhaseTimeout(room, () => {
+    if (room.phase === 'VALIDATION') finishRound(io, room);
+  }, VALIDATION_MAX_MS);
 }
 
 export function handleVote(
@@ -138,46 +197,59 @@ export function handleVote(
   votes: { [catIndex: number]: { [playerId: string]: boolean } }
 ): void {
   if (room.phase !== 'VALIDATION') return;
+  // A reconnect resets the client's local "submitted" flag, which previously let
+  // a player re-open the ballot and overwrite their own votes. First vote wins.
+  if (room.votedPlayers.has(voterId)) return;
 
   // Store votes
   for (const catIdx of Object.keys(votes)) {
     const catIndex = Number(catIdx);
+    if (!Number.isInteger(catIndex) || catIndex < 0 || catIndex >= room.settings.numCategories) continue;
     if (!room.voteState[catIndex]) room.voteState[catIndex] = {};
     for (const playerId of Object.keys(votes[catIndex])) {
       if (playerId === voterId) continue; // Can't vote on own answers
+      if (!room.roundAnswers[playerId]) continue; // Not a real answer in this round
       if (!room.voteState[catIndex][playerId]) room.voteState[catIndex][playerId] = {};
-      room.voteState[catIndex][playerId][voterId] = votes[catIndex][playerId];
+      room.voteState[catIndex][playerId][voterId] = Boolean(votes[catIndex][playerId]);
     }
   }
 
   room.votedPlayers.add(voterId);
+  touchRoom(room);
 
   io.to(room.code).emit('game:player-voted', {
     votedCount: room.votedPlayers.size,
-    totalPlayers: room.players.filter((p) => p.connected).length,
+    totalPlayers: activePlayerIds(room).length,
   });
 
-  // Check if all players have voted
-  const connectedPlayers = room.players.filter((p) => p.connected);
-  if (room.votedPlayers.size >= connectedPlayers.length) {
+  if (allVoted(room)) {
     finishRound(io, room);
   }
 }
 
 function finishRound(io: Server, room: Room): void {
+  if (room.closed) return;
+  if (room.phaseTimeoutId) {
+    clearTimeout(room.phaseTimeoutId);
+    room.phaseTimeoutId = null;
+  }
+
   const validationResults = validateAnswers(
     room.roundAnswers,
     room.currentLetter,
     room.settings.numCategories,
     room.settings.validationMode,
-    room.voteState,
-    room.players.filter((p) => p.connected).length
+    room.voteState
   );
+
+  const nicknames: { [playerId: string]: string } = {};
+  for (const p of room.players) nicknames[p.id] = p.nickname;
 
   const roundResults = calculateRoundResults(
     room.roundAnswers,
     validationResults,
-    room.settings.numCategories
+    room.settings.numCategories,
+    nicknames
   );
   room.roundResults = roundResults;
 
@@ -187,32 +259,29 @@ function finishRound(io: Server, room: Room): void {
   }
 
   const isFinalRound = room.currentRound >= room.settings.numRounds;
+  const payloadPlayers = room.players.map((p) => ({
+    id: p.id,
+    nickname: p.nickname,
+    totalScore: p.totalScore,
+    roundScore: sumRoundPoints(roundResults, p.id),
+  }));
 
   if (isFinalRound) {
     room.phase = 'FINAL_RESULTS';
     io.to(room.code).emit('game:final-results', {
       roundResults: serializeRoundResults(roundResults),
-      players: room.players.map((p) => ({
-        id: p.id,
-        nickname: p.nickname,
-        totalScore: p.totalScore,
-        roundScore: sumRoundPoints(roundResults, p.id),
-      })),
+      players: payloadPlayers,
     });
   } else {
     room.phase = 'ROUND_RESULTS';
     io.to(room.code).emit('game:round-results', {
       roundResults: serializeRoundResults(roundResults),
-      players: room.players.map((p) => ({
-        id: p.id,
-        nickname: p.nickname,
-        totalScore: p.totalScore,
-        roundScore: sumRoundPoints(roundResults, p.id),
-      })),
+      players: payloadPlayers,
       currentRound: room.currentRound,
       totalRounds: room.settings.numRounds,
     });
   }
+  touchRoom(room);
 }
 
 function serializeRoundResults(results: { [key: number]: any }): any {
@@ -238,8 +307,13 @@ export function resetForPlayAgain(room: Room): void {
     clearTimeout(room.timerId);
     room.timerId = null;
   }
+  if (room.phaseTimeoutId) {
+    clearTimeout(room.phaseTimeoutId);
+    room.phaseTimeoutId = null;
+  }
   room.timerEndsAt = null;
   for (const player of room.players) {
     player.totalScore = 0;
   }
+  touchRoom(room);
 }

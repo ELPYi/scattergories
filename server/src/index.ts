@@ -11,7 +11,7 @@ app.use(express.json());
 
 const httpServer = createServer(app);
 
-setupSocketIO(httpServer);
+const io = setupSocketIO(httpServer);
 
 // Health check
 app.get('/health', (_, res) => {
@@ -25,10 +25,25 @@ app.get('*', (_req, res) => {
   res.sendFile(path.join(clientDist, 'index.html'));
 });
 
-// Cleanup stale rooms every 10 minutes
-setInterval(cleanupStaleRooms, 10 * 60 * 1000);
+// Reap rooms that have been empty and quiet for a while
+setInterval(cleanupStaleRooms, 5 * 60 * 1000);
 
 const PORT = process.env.PORT || 3001;
-httpServer.listen(Number(PORT), '0.0.0.0', () => {
+const server = httpServer.listen(Number(PORT), '0.0.0.0', () => {
   console.log(`Scattergories server running on port ${PORT} (all interfaces)`);
 });
+
+// Close sockets deliberately on redeploy so clients see a clean disconnect and
+// start reconnecting straight away, rather than waiting out a ping timeout.
+// Room state is in memory, so games do not survive a restart either way.
+let shuttingDown = false;
+for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+  process.on(signal, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`${signal} received, shutting down`);
+    io.close(() => server.close(() => process.exit(0)));
+    // Don't hang forever if a socket refuses to close.
+    setTimeout(() => process.exit(0), 5000).unref();
+  });
+}

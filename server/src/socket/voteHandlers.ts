@@ -1,5 +1,5 @@
 import { Server, Socket } from 'socket.io';
-import { getRoomBySocketId } from '../roomManager';
+import { getRoomBySocketId, getPlayerBySocketId } from '../roomManager';
 import { handleVote } from '../gameStateMachine';
 
 export function registerVoteHandlers(io: Server, socket: Socket): void {
@@ -13,8 +13,16 @@ export function registerVoteHandlers(io: Server, socket: Socket): void {
       callback?.({ ok: false, error: 'Not in validation phase' });
       return;
     }
+    // Vote must be attributed to the stable player id, not the current socket
+    // id, or a reconnected player is treated as a separate voter (and can vote
+    // on their own answers).
+    const player = getPlayerBySocketId(room, socket.id);
+    if (!player) {
+      callback?.({ ok: false, error: 'Not in a room' });
+      return;
+    }
 
-    handleVote(io, room, socket.id, data.votes);
+    handleVote(io, room, player.id, data?.votes ?? {});
     callback?.({ ok: true });
   });
 }

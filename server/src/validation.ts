@@ -6,8 +6,7 @@ export function validateAnswers(
   letter: string,
   numCategories: number,
   mode: ValidationMode,
-  voteState?: VoteState,
-  totalPlayers?: number
+  voteState?: VoteState
 ): { [playerId: string]: { [catIndex: number]: boolean } } {
   const results: { [playerId: string]: { [catIndex: number]: boolean } } = {};
   const lowerLetter = letter.toLowerCase();
@@ -34,17 +33,16 @@ export function validateAnswers(
           results[playerId][i] = true;
           break;
 
-        case 'vote':
-          if (voteState && totalPlayers !== undefined) {
-            const votes = voteState[i]?.[playerId] || {};
-            const acceptCount = Object.values(votes).filter((v) => v).length;
-            // Majority needed (the answerer doesn't vote on their own)
-            const voterCount = totalPlayers - 1;
-            results[playerId][i] = voterCount === 0 || acceptCount > voterCount / 2;
-          } else {
-            results[playerId][i] = true;
-          }
+        case 'vote': {
+          const cast = Object.values(voteState?.[i]?.[playerId] ?? {});
+          // Majority of the votes actually cast. Measuring against the
+          // theoretical voter count instead would reject perfectly good answers
+          // whenever someone never voted - a mid-validation disconnect, or the
+          // validation backstop firing - silently zeroing the round.
+          const accepted = cast.filter(Boolean).length;
+          results[playerId][i] = cast.length === 0 || accepted * 2 > cast.length;
           break;
+        }
       }
     }
   }

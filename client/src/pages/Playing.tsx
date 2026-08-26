@@ -11,7 +11,9 @@ export default function Playing() {
   const { t, language } = useI18n();
   const secondsLeft = useTimer(state.timerEndsAt);
   const [answers, setAnswers] = useState<{ [key: number]: string }>({});
-  const [submitted, setSubmitted] = useState(false);
+  // Seeded from the server so a mid-round reconnect does not offer a fresh form
+  // for answers that were already accepted.
+  const [submitted, setSubmitted] = useState(state.hasSubmitted);
   const [showWarning, setShowWarning] = useState(false);
   const answersRef = useRef(answers);
   const submittedRef = useRef(submitted);
@@ -19,6 +21,11 @@ export default function Playing() {
   // Keep refs in sync so the auto-submit effect reads the latest values
   answersRef.current = answers;
   submittedRef.current = submitted;
+
+  // A reconnect that lands mid-round tells us we already submitted.
+  useEffect(() => {
+    if (state.hasSubmitted) setSubmitted(true);
+  }, [state.hasSubmitted]);
 
   // Auto-submit when local timer runs out
   useEffect(() => {
