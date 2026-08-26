@@ -4,7 +4,8 @@ import { normalizeAnswer } from './utils';
 export function calculateRoundResults(
   answers: RoundAnswers,
   validationResults: { [playerId: string]: { [catIndex: number]: boolean } },
-  numCategories: number
+  numCategories: number,
+  nicknames: { [playerId: string]: string } = {}
 ): RoundResult {
   const results: RoundResult = {};
 
@@ -40,6 +41,7 @@ export function calculateRoundResults(
       if (!isValid || !normalized) {
         catResults.push({
           playerId,
+          nickname: nicknames[playerId] ?? '',
           answer: rawAnswer,
           valid: false,
           duplicate: false,
@@ -50,6 +52,7 @@ export function calculateRoundResults(
         const isDuplicate = duplicatePlayers.length > 1;
         catResults.push({
           playerId,
+          nickname: nicknames[playerId] ?? '',
           answer: rawAnswer,
           valid: true,
           duplicate: isDuplicate,

@@ -5,11 +5,14 @@ import {
   getRoom,
   removePlayer,
   getRoomBySocketId,
+  getPlayerBySocketId,
   updateSettings,
   markPlayerDisconnected,
   reconnectPlayer,
+  touchRoom,
 } from '../roomManager';
-import { Room } from '../types';
+import { checkPhaseCompletion } from '../gameStateMachine';
+import { Player, Room } from '../types';
 
 function serializePlayers(room: Room) {
   return room.players.map((p) => ({
@@ -40,9 +43,13 @@ function serializeRoundResults(results: { [key: number]: any }) {
   return out;
 }
 
-function serializeRoom(room: Room) {
+function serializeRoom(room: Room, viewer?: Player) {
   return {
     code: room.code,
+    // So a reconnecting client restores its "already submitted / already voted"
+    // state instead of offering a blank form it will not be allowed to send.
+    hasSubmitted: viewer ? room.submittedPlayers.has(viewer.id) : false,
+    hasVoted: viewer ? room.votedPlayers.has(viewer.id) : false,
     players: serializePlayers(room),
     settings: room.settings,
     phase: room.phase,
@@ -66,7 +73,8 @@ export function registerLobbyHandlers(io: Server, socket: Socket): void {
   socket.on('room:create', (data: { nickname: string }, callback) => {
     const room = createRoom(socket.id, data.nickname);
     socket.join(room.code);
-    callback({ ok: true, room: serializeRoom(room), playerId: socket.id });
+    const player = room.players[0];
+    callback({ ok: true, room: serializeRoom(room, player), playerId: player.id, token: player.token });
   });
 
   socket.on('room:join', (data: { code: string; nickname: string }, callback) => {
@@ -76,13 +84,14 @@ export function registerLobbyHandlers(io: Server, socket: Socket): void {
       return;
     }
     socket.join(room.code);
-    callback({ ok: true, room: serializeRoom(room), playerId: socket.id });
+    const player = getPlayerBySocketId(room, socket.id)!;
+    callback({ ok: true, room: serializeRoom(room, player), playerId: player.id, token: player.token });
 
     // Notify others
     socket.to(room.code).emit('room:player-joined', {
       player: {
-        id: socket.id,
-        nickname: data.nickname.trim().slice(0, 20),
+        id: player.id,
+        nickname: player.nickname,
         isHost: false,
         connected: true,
         totalScore: 0,
@@ -90,17 +99,32 @@ export function registerLobbyHandlers(io: Server, socket: Socket): void {
     });
   });
 
-  socket.on('room:rejoin', (data: { code: string; nickname: string }, callback) => {
-    const room = getRoom(data.code);
+  socket.on('room:rejoin', (data: { code: string; token: string }, callback) => {
+    const room = getRoom(data.code ?? '');
     if (!room) {
-      callback({ ok: false, error: 'Room not found' });
+      callback({ ok: false, error: 'Room not found', fatal: true });
       return;
     }
 
-    const player = reconnectPlayer(room, data.nickname, socket.id);
-    if (!player) {
-      callback({ ok: false, error: 'Player not found or already connected' });
+    const result = reconnectPlayer(room, data.token, socket.id);
+    if (!result) {
+      // Token no longer matches a slot — they were removed after the grace
+      // period, or the session belongs to a room that has since been recycled.
+      callback({ ok: false, error: 'Your seat in this room is no longer held', fatal: true });
       return;
+    }
+
+    const { player, staleSocketId } = result;
+
+    // Close the half-open socket this player was previously on, so it cannot
+    // later fire a `disconnect` that clobbers the fresh connection.
+    if (staleSocketId) {
+      const stale = io.sockets.sockets.get(staleSocketId);
+      if (stale) {
+        stale.removeAllListeners('disconnect');
+        stale.leave(room.code);
+        stale.disconnect(true);
+      }
     }
 
     socket.join(room.code);
@@ -110,7 +134,7 @@ export function registerLobbyHandlers(io: Server, socket: Socket): void {
       players: serializePlayers(room),
     });
 
-    callback({ ok: true, room: serializeRoom(room), playerId: player.id });
+    callback({ ok: true, room: serializeRoom(room, player), playerId: player.id, token: player.token });
   });
 
   socket.on('room:update-settings', (data: { settings: any }, callback) => {
@@ -119,9 +143,15 @@ export function registerLobbyHandlers(io: Server, socket: Socket): void {
       callback?.({ ok: false, error: 'Not in a room' });
       return;
     }
-    const player = room.players.find((p) => p.socketId === socket.id);
+    const player = getPlayerBySocketId(room, socket.id);
     if (!player?.isHost) {
       callback?.({ ok: false, error: 'Not the host' });
+      return;
+    }
+    // Changing numCategories mid-round would desync validation and scoring from
+    // the categories players actually answered.
+    if (room.phase !== 'LOBBY') {
+      callback?.({ ok: false, error: 'Settings can only be changed in the lobby' });
       return;
     }
     updateSettings(room, data.settings);
@@ -144,7 +174,7 @@ function handleTemporaryDisconnect(io: Server, socket: Socket): void {
   const room = getRoomBySocketId(socket.id);
   if (!room) return;
 
-  const player = room.players.find((p) => p.socketId === socket.id);
+  const player = getPlayerBySocketId(room, socket.id);
   if (!player) return;
 
   const playerId = player.id;
@@ -152,12 +182,13 @@ function handleTemporaryDisconnect(io: Server, socket: Socket): void {
 
   markPlayerDisconnected(room, socket.id, (removedPlayerId) => {
     // Grace period expired — player permanently removed
-    if (room.players.length > 0) {
-      io.to(roomCode).emit('room:player-left', {
-        playerId: removedPlayerId,
-        players: serializePlayers(room),
-      });
-    }
+    if (room.closed || room.players.length === 0) return;
+    io.to(roomCode).emit('room:player-left', {
+      playerId: removedPlayerId,
+      players: serializePlayers(room),
+    });
+    // Losing a player can be what completes the current phase.
+    checkPhaseCompletion(io, room);
   });
 
   socket.leave(roomCode);
@@ -167,22 +198,28 @@ function handleTemporaryDisconnect(io: Server, socket: Socket): void {
     playerId,
     players: serializePlayers(room),
   });
+
+  // The remaining players may now be the only ones we were waiting on.
+  checkPhaseCompletion(io, room);
 }
 
 function handlePermanentLeave(io: Server, socket: Socket): void {
   const room = getRoomBySocketId(socket.id);
   if (!room) return;
 
-  const player = room.players.find((p) => p.socketId === socket.id);
+  const player = getPlayerBySocketId(room, socket.id);
   const playerId = player?.id;
+  const roomCode = room.code;
 
   removePlayer(room, socket.id);
-  socket.leave(room.code);
+  socket.leave(roomCode);
+  touchRoom(room);
 
-  if (room.players.length > 0) {
-    io.to(room.code).emit('room:player-left', {
+  if (!room.closed && room.players.length > 0) {
+    io.to(roomCode).emit('room:player-left', {
       playerId,
       players: serializePlayers(room),
     });
+    checkPhaseCompletion(io, room);
   }
 }

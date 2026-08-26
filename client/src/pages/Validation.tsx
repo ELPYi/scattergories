@@ -1,13 +1,20 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useGame } from '../context/GameContext';
 import { useI18n } from '../context/I18nContext';
 import { translateCategory } from '../lib/categoryTranslations';
+import { normalizeAnswer, isWrongLetter as checkWrongLetter } from '../lib/normalize';
 
 export default function Validation() {
   const { state, submitVotes } = useGame();
   const { t, language } = useI18n();
   const [votes, setVotes] = useState<{ [catIndex: number]: { [playerId: string]: boolean } }>({});
-  const [submitted, setSubmitted] = useState(false);
+  const [submitted, setSubmitted] = useState(state.hasVoted);
+
+  // The server accepts only one ballot per player per round, so a reconnect must
+  // restore the waiting state rather than re-open voting.
+  useEffect(() => {
+    if (state.hasVoted) setSubmitted(true);
+  }, [state.hasVoted]);
 
   if (!state.answersForVoting) return null;
 
@@ -19,7 +26,8 @@ export default function Validation() {
   for (let catIdx = 0; catIdx < state.categories.length; catIdx++) {
     const answerMap = new Map<string, string[]>();
     for (const [pid, data] of allPlayers) {
-      const raw = (data.answers[catIdx] || '').trim().toLowerCase();
+      // Same normalisation the server uses, so the highlight matches the score.
+      const raw = normalizeAnswer(data.answers[catIdx] || '');
       if (!raw) continue;
       const existing = answerMap.get(raw) || [];
       existing.push(pid);
@@ -36,7 +44,7 @@ export default function Validation() {
     duplicatesPerCat[catIdx]?.has(pid) ?? false;
 
   const isWrongLetter = (answer: string): boolean =>
-    answer.length > 0 && !answer.toLowerCase().startsWith(state.currentLetter.toLowerCase());
+    checkWrongLetter(answer, state.currentLetter);
 
   const toggleVote = (catIndex: number, playerId: string) => {
     setVotes((prev) => {
@@ -59,11 +67,12 @@ export default function Validation() {
     const fullVotes: { [catIndex: number]: { [playerId: string]: boolean } } = {};
     for (let i = 0; i < state.categories.length; i++) {
       fullVotes[i] = {};
-      for (const [pid, data] of otherPlayers) {
-        const answer = (data.answers[i] || '').trim();
-        const isDup = isDuplicate(i, pid);
-        const wrongLetter = isWrongLetter(answer);
-        fullVotes[i][pid] = (answer && !isDup && !wrongLetter) ? getVote(i, pid) : false;
+      for (const [pid] of otherPlayers) {
+        // Send the player's raw intent only. Blank answers, wrong letters and
+        // duplicates are all judged server-side, so forcing a `false` here just
+        // meant any client/server disagreement about normalisation silently
+        // rejected a valid answer.
+        fullVotes[i][pid] = getVote(i, pid);
       }
     }
     submitVotes(fullVotes);

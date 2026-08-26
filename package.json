@@ -5,7 +5,9 @@
   "scripts": {
     "dev": "concurrently \"npm run dev -w server\" \"npm run dev -w client\"",
     "build": "npm install && npm run build -w client && npm run build -w server",
-    "start": "node server/dist/index.js"
+    "start": "node server/dist/index.js",
+    "test": "npm run build -w server && node server/test-scoring.mjs",
+    "test:integration": "node server/test-reconnect.mjs"
   },
   "devDependencies": {
     "concurrently": "^8.2.2"
